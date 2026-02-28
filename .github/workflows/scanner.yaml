@@ -1,0 +1,85 @@
+name: External Security Scan
+
+on:
+  repository_dispatch:
+    types: [security-scan]
+
+permissions:
+  contents: read
+  security-events: write   # CodeQL / SARIF ke liye (optional lekin better)
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout scanner repo (not needed for target)
+        uses: actions/checkout@v4
+
+      - name: Clone target repository or gist
+        run: |
+          TARGET="${{ github.event.client_payload.target_url }}"
+          if [[ "$TARGET" == *"gist.github.com"* ]]; then
+            # Gist ko clone karne ka tarika
+            git clone https://github.com/${TARGET#https://gist.github.com/}.git target || exit 1
+          else
+            git clone "$TARGET" target || exit 1
+          fi
+
+      - name: Determine languages for CodeQL (auto)
+        id: languages
+        run: |
+          LANGUAGES=$(find target -type f \( -name "*.js" -o -name "*.py" -o -name "*.java" -o -name "*.go" -o -name "*.cs" -o -name "*.cpp" \) | xargs -n1 dirname | sort -u | wc -l)
+          echo "count=$LANGUAGES" >> $GITHUB_OUTPUT
+          # Simple heuristic – agar >0 toh try karo
+
+      - name: Initialize CodeQL (only if code detected)
+        if: steps.languages.outputs.count > 0
+        uses: github/codeql-action/init@v3
+        with:
+          languages: javascript,python,java,go,csharp  # add more if needed
+          queries: security-extended,security-and-quality
+
+      - name: Perform CodeQL Analysis
+        if: steps.languages.outputs.count > 0
+        uses: github/codeql-action/analyze@v3
+        with:
+          upload: false   # hum upload nahi kar rahe scanner repo mein alerts
+
+      - name: Run Semgrep (SAST)
+        uses: returntocorp/semgrep-action@v2
+        with:
+          scan-directory: target
+          config: auto   # ya p/r2c-security-audit
+          publishToken: ${{ secrets.SEMGREP_APP_TOKEN }}   # optional – agar account hai toh
+
+      - name: Run Trivy (vulnerabilities + misconfigs)
+        uses: aquasecurity/trivy-action@master
+        with:
+          scan-type: 'fs'
+          scan-ref: 'target'
+          format: 'table'
+          output: 'trivy-results.txt'
+          severity: 'HIGH,CRITICAL'
+          ignore-unfixed: true
+
+      - name: Upload Trivy results as artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: scan-results
+          path: trivy-results.txt
+
+      - name: Create summary Gist with results
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}   # built-in token
+        run: |
+          SUMMARY="## Security Scan Results\nTarget: ${{ github.event.client_payload.target_url }}\n\n"
+          if [ -f trivy-results.txt ]; then
+            SUMMARY="$SUMMARY### Trivy Findings\n\`\`\`\n$(cat trivy-results.txt)\n\`\`\`\n"
+          fi
+          SUMMARY="$SUMMARY\nSemgrep & CodeQL logs Actions tab mein dekho."
+          
+          RESPONSE=$(gh gist create --public --desc "Security Scan ${{ github.run_id }}" --filename results.md <<< "$SUMMARY")
+          echo "GIST_URL=$RESPONSE" >> $GITHUB_ENV
+
+      - name: Show Gist link in logs
+        run: echo "Results Gist → ${{ env.GIST_URL }}"
